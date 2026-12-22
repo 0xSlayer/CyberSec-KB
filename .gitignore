@@ -3,6 +3,13 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE
+!/CHANGELOG.md
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/tests.yml
 !/kb.py
 !/bench.py
 !/test_kb.py

@@ -1,8 +1,11 @@
 # CyberSec-KB
 
+[![Тесты Windows и Ubuntu](https://github.com/0xSlayer/CyberSec-KB/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/0xSlayer/CyberSec-KB/actions/workflows/tests.yml)
+[![Лицензия AGPL v3](https://img.shields.io/badge/license-AGPL%20v3-blue)](LICENSE)
+
 Локальная база знаний для анализа журналов и проверки сведений об уязвимостях. Работает из командной строки и как MCP-сервер для LM Studio. Python выполняет расчёты и поиск по снимкам данных, а аналитик проверяет выводы по исходным записям.
 
-**0.8.0** · Python 3.11+ · SQLite с FTS5 · 27 MCP-инструментов · ручные обновления
+[**0.8.0**](CHANGELOG.md) · Python 3.11+ · SQLite с FTS5 · 27 MCP-инструментов · ручные обновления
 
 ## Попробовать без сети
 
@@ -56,10 +59,13 @@ python -I -B kb.py check
 
 ## Документация
 
+- [История изменений](CHANGELOG.md)
 - [Каталоги, загрузка без сети и восстановление](docs/catalogs.md)
 - [Справочник MCP, расчёты, документы и тестирование](docs/usage.md)
 - [Учебное задание AD-01](examples/ad01/LMStudio-AD-01.txt) и [критерии проверки](examples/ad01/AD-01-Reviewer.md)
 
 Для разработки запускайте python -I -B test_kb.py. Тесты используют временные файлы, синтетические данные и локальный имитатор API. Проверка DACL выполняется только в Windows. В Git явно разрешены файлы проекта. При добавлении нового исходного файла обновите .gitignore и проверьте состав коммита.
 
-CyberSec-KB — независимый проект. Условия использования внешних данных определяют их поставщики.
+## Лицензия
+
+Код CyberSec-KB распространяется по [GNU AGPL v3.0](LICENSE). Условия использования внешних данных определяют их поставщики.
