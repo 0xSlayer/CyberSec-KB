@@ -2252,10 +2252,20 @@ IR_RULES=[
  ("audit",r"включить.{0,36}(аудит|5145|4663)|evtx.{0,40}до очистки","Позднее включение аудита не восстанавливает прошлое. Ищи сохранённые ранее копии."),
  ("dc",r"(ubuntu|linux|web\d+).{0,40}47(?:68|69)","Уточни роль узла. События выдачи билетов Windows ищи на DC."),
  ("evidence",r"открыть.{0,36}(документ|в word)|анализ документа.{0,15}в word","Сохрани оригинал. Начни со статического анализа копии в изолированной среде.")]
+
+# Restrict negation to the current claim. Keep parenthetical commas and
+# version dots intact. A comma or "и" can also introduce another indicator.
+_IR_CLAIM_BREAK = re.compile(
+    r"[;!?]|\.(?=\s|$)|\b(?:но|однако|зато|а)\b"
+    r"|(?:,|\bи\b)\s*(?=(?:(?:событие|event(?:id)?|порт|port)\s*[=:]?\s*)?"
+    r"(?:443|rc4|0x1[78]|4769|4771|514[05]|bytesout|\d+\s*(?:gib|гиб)|"
+    r"статус test|заголовок sigma|тег sigma)\b)"
+)
+
 def ir_rule_hit(key, pattern, line):
     if key in ("transport","preauth","sigma","bytes","ticket","port","copy"):
         return any(pattern.search(part) and not re.search(r"\bне\s+(?:доказыва|подтвержда|значит|гарантир|указывает)",part)
-                   for part in re.split(r"[;!?]|\.(?=\s|$)",line))
+                   for part in _IR_CLAIM_BREAK.split(line))
     if key!="series":
         return bool(pattern.search(line))
     # Do not transfer advice between unrelated ATT&CK techniques.
