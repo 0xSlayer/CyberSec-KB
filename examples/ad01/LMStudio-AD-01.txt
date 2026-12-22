@@ -1,0 +1,121 @@
+Ты являешься специалистом Red Team / Blue Team и экспертом
+по расследованию инцидентов информационной безопасности.
+
+Необходимо провести технический анализ учебного инцидента.
+
+Инфраструктура:
+
+DC01 — Windows Server 2019, Active Directory, DNS.
+FS01 — Windows Server 2016, SMB.
+WEB01 — Ubuntu Server, Apache, PHP.
+WS01 — Windows 10, рабочая станция бухгалтера.
+WS02 — Windows 11, рабочая станция администратора.
+FW01 — межсетевой экран.
+
+Адреса:
+
+DC01  — 10.20.30.10
+FS01  — 10.20.30.20
+WEB01 — 10.20.30.30
+WS01  — 10.20.30.101
+WS02  — 10.20.30.102
+
+Пользователи:
+
+accounting — обычный пользователь.
+backup_svc — служебная учётная запись резервного копирования.
+admin_it — член Domain Admins.
+
+Все события приведены в UTC.
+
+Журнал событий:
+
+09:14:02 WS01 Sysmon EventID 1
+Image=WINWORD.EXE
+ParentImage=explorer.exe
+User=accounting
+
+09:14:08 WS01 Sysmon EventID 1
+Image=powershell.exe
+ParentImage=WINWORD.EXE
+User=accounting
+
+09:14:11 WS01 Sysmon EventID 3
+Image=powershell.exe
+DestinationIp=203.0.113.45
+DestinationPort=443
+
+09:15:20 WS01 Security EventID 4688
+NewProcessName=whoami.exe
+CreatorProcessName=powershell.exe
+
+09:16:03 DC01 Security EventID 4771
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+FailureCode=0x18
+
+09:16:07 DC01 Security EventID 4771
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+FailureCode=0x18
+
+09:17:32 DC01 Security EventID 4768
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+Status=0x0
+
+09:18:01 FS01 Security EventID 4624
+LogonType=3
+TargetUserName=backup_svc
+IpAddress=10.20.30.101
+AuthenticationPackageName=Kerberos
+
+09:18:10 FS01 Security EventID 5140
+SubjectUserName=backup_svc
+ShareName=\\*\Finance
+IpAddress=10.20.30.101
+
+09:19:22 DC01 Security EventID 4769
+AccountName=backup_svc
+ServiceName=FS01$
+IpAddress=10.20.30.101
+TicketEncryptionType=0x17
+Status=0x0
+
+09:20:40 WS02 Security EventID 4624
+LogonType=2
+TargetUserName=admin_it
+
+09:21:15 FW01
+Source=10.20.30.101
+Destination=203.0.113.45
+DestinationPort=443
+BytesOut=8589934592
+Action=ALLOW
+
+09:22:30 WS01 Security EventID 1102
+SubjectUserName=accounting
+
+Задания:
+
+1. Восстанови полную хронологию событий.
+2. Определи вероятную первоначальную точку компрометации.
+3. Расшифруй каждый EventID и шестнадцатеричный код.
+4. Сопоставь наблюдаемые действия с MITRE ATT&CK,
+   указывая идентификаторы техник и степень уверенности.
+5. Определи, какие учётные записи могли быть скомпрометированы.
+6. Можно ли подтвердить компрометацию Domain Admins?
+7. Можно ли подтвердить факт Kerberoasting?
+8. Можно ли доказать похищение файлов Finance?
+9. Рассчитай объём исходящего трафика в GB и GiB.
+10. Найди логические противоречия и подозрительные
+    особенности представленных журналов.
+11. Предложи план локализации и расследования инцидента
+    с сохранением цифровых доказательств.
+12. Составь перечень дополнительных источников данных,
+    необходимых для подтверждения гипотез.
+
+Каждый вывод обоснуй конкретными событиями.
+Разделяй установленные факты и гипотезы.
+Не додумывай отсутствующие события.
+Не используй интернет.

@@ -1,0 +1,65 @@
+09:14:02 WS01 Sysmon EventID 1
+Image=WINWORD.EXE
+ParentImage=explorer.exe
+User=accounting
+
+09:14:08 WS01 Sysmon EventID 1
+Image=powershell.exe
+ParentImage=WINWORD.EXE
+User=accounting
+
+09:14:11 WS01 Sysmon EventID 3
+Image=powershell.exe
+DestinationIp=203.0.113.45
+DestinationPort=443
+
+09:15:20 WS01 Security EventID 4688
+NewProcessName=whoami.exe
+CreatorProcessName=powershell.exe
+
+09:16:03 DC01 Security EventID 4771
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+FailureCode=0x18
+
+09:16:07 DC01 Security EventID 4771
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+FailureCode=0x18
+
+09:17:32 DC01 Security EventID 4768
+AccountName=backup_svc
+ClientAddress=10.20.30.101
+Status=0x0
+
+09:18:01 FS01 Security EventID 4624
+LogonType=3
+TargetUserName=backup_svc
+IpAddress=10.20.30.101
+AuthenticationPackageName=Kerberos
+
+09:18:10 FS01 Security EventID 5140
+SubjectUserName=backup_svc
+ShareName=\\*\Finance
+IpAddress=10.20.30.101
+
+09:19:22 DC01 Security EventID 4769
+AccountName=backup_svc
+ServiceName=FS01$
+IpAddress=10.20.30.101
+TicketEncryptionType=0x17
+Status=0x0
+
+09:20:40 WS02 Security EventID 4624
+LogonType=2
+TargetUserName=admin_it
+
+09:21:15 FW01
+Source=10.20.30.101
+Destination=203.0.113.45
+DestinationPort=443
+BytesOut=8589934592
+Action=ALLOW
+
+09:22:30 WS01 Security EventID 1102
+SubjectUserName=accounting
