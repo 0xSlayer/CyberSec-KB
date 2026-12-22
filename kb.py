@@ -179,6 +179,117 @@ def staging_file(target):
     finally:
         path.unlink(missing_ok=True)
 
+def _acl_entries(raw):
+    """Read ordered ACEs, retaining every byte except unused ACL capacity."""
+    import struct
+    if len(raw) < 8:
+        raise ValueError("Invalid ACL header")
+    revision, size, count = struct.unpack_from("<BxHH", raw)
+    if size != len(raw) or revision not in (2, 4):
+        raise ValueError("Invalid ACL size or revision")
+    pos, entries = 8, []
+    for _ in range(count):
+        length = int.from_bytes(raw[pos+2:pos+4], "little")
+        if length < 4 or length % 4 or pos + length > size:
+            raise ValueError("Invalid ACE size")
+        entries.append(raw[pos:pos+length])
+        pos += length
+    return revision, tuple(entries)
+
+def _dacl_for_write(snapshot):
+    """Allow inheritance only if the original file allowed it."""
+    import struct
+    flags, revision, entries = snapshot
+    if flags & 0x1000:  # SE_DACL_PROTECTED
+        mode = 0x80000000  # PROTECTED_DACL_SECURITY_INFORMATION
+    else:
+        mode = 0x20000000  # UNPROTECTED_DACL_SECURITY_INFORMATION
+        # Windows regenerates inherited ACEs from the parent. Never turn them
+        # into explicit grants. Preserve explicit denies, order and duplicates.
+        entries = tuple(ace for ace in entries if not (ace[1] & 0x10))
+    body = b"".join(entries)
+    # An empty ACL has a real header. A NULL ACL would grant everyone access.
+    return mode | 4, struct.pack("<BxHHxx", revision, 8+len(body), len(entries)) + body
+
+def _read_win_dacl(path):
+    import ctypes as c
+    from ctypes import wintypes as w
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    free = c.WinDLL("kernel32").LocalFree
+    free.argtypes, free.restype = [c.c_void_p], c.c_void_p
+    get = adv.GetNamedSecurityInfoW
+    get.argtypes = [w.LPCWSTR, c.c_int, w.DWORD] + [c.POINTER(c.c_void_p)] * 5
+    get.restype = w.DWORD
+    control = adv.GetSecurityDescriptorControl
+    control.argtypes = [c.c_void_p, c.POINTER(w.WORD), c.POINTER(w.DWORD)]
+    control.restype = w.BOOL
+    sd, acl = c.c_void_p(), c.c_void_p()
+    err = get(str(path), 1, 4, None, None, c.byref(acl), None, c.byref(sd))
+    if err:
+        raise c.WinError(err)
+    try:
+        flags, version = w.WORD(), w.DWORD()
+        if not control(sd, c.byref(flags), c.byref(version)):
+            raise c.WinError(c.get_last_error())
+        if not acl.value or not (flags.value & 4):
+            raise PermissionError(f"Missing or NULL DACL: {path}")
+        size = w.WORD.from_address(acl.value + 2).value
+        # Compare protection and inheritance request, not the AI bookkeeping bit.
+        return (flags.value & 0x1100, *_acl_entries(c.string_at(acl, size)))
+    finally:
+        free(sd)
+
+def _write_win_dacl(path, snapshot):
+    import ctypes as c
+    from ctypes import wintypes as w
+    mode, raw = _dacl_for_write(snapshot)
+    set_info = c.WinDLL("advapi32").SetNamedSecurityInfoW
+    set_info.argtypes = [w.LPWSTR, c.c_int, w.DWORD] + [c.c_void_p] * 4
+    set_info.restype = w.DWORD
+    err = set_info(str(path), 1, mode, None, None, c.create_string_buffer(raw), None)
+    if err:
+        raise c.WinError(err)
+
+def _replace_win_file(tmp, target, backup):
+    import ctypes
+    from ctypes import wintypes
+    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID]
+    replace.restype = wintypes.BOOL
+    if not replace(str(target), str(tmp), str(backup), 0, None, None):
+        err = ctypes.WinError(ctypes.get_last_error())
+        raise OSError(f"ReplaceFileW: {err}. Проверьте {target} и {backup}") from err
+
+def _commit_win_config(tmp, target, backup, original):
+    before = _read_win_dacl(target)
+    staged, expected = tmp.stat(), tmp.read_bytes()
+    previous = target.stat()
+
+    def unchanged():
+        return (os.path.samestat(staged, target.lstat())
+                and os.path.samestat(previous, backup.lstat())
+                and target.read_bytes() == expected and backup.read_bytes() == original)
+
+    _replace_win_file(tmp, target, backup)
+    try:
+        if _read_win_dacl(target) == before:
+            return
+        # Some Windows runners add explicit copies of inherited ACEs during
+        # ReplaceFileW. Restore the original policy, then verify independently.
+        if not unchanged():
+            raise OSError("Configuration replaced concurrently")
+        _write_win_dacl(target, before)
+        if _read_win_dacl(target) != before:
+            raise PermissionError("DACL changed after ReplaceFileW")
+    except (OSError, ValueError) as error:
+        try:
+            if not unchanged():
+                raise OSError("Configuration or backup changed concurrently")
+            os.replace(backup, target)
+        except OSError as rollback:
+            raise OSError(f"Не удалось восстановить {target}. Проверьте {backup}: {rollback}") from error
+        raise OSError(f"Ошибка проверки DACL. Исходный файл восстановлен: {target}") from error
+
 def commit_config(tmp, target, backup, original):
     if original is None:
         if os.name == "nt":
@@ -187,17 +298,7 @@ def commit_config(tmp, target, backup, original):
             os.link(tmp, target)
         return
     if os.name == "nt":
-        # Keep the previous config's DACL and the original file as a backup.
-        # Never fall back to replacing a file if merging its ACL failed.
-        import ctypes
-        from ctypes import wintypes
-        replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
-        replace.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID]
-        replace.restype = wintypes.BOOL
-        if not replace(str(target), str(tmp), str(backup), 0, None, None):
-            err = ctypes.WinError(ctypes.get_last_error())
-            raise OSError(f"ReplaceFileW: {err}. Проверьте {target} и {backup}") from err
-        return
+        return _commit_win_config(tmp, target, backup, original)
     with open(backup, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as fp:
         fp.write(original)
     os.replace(tmp, target)

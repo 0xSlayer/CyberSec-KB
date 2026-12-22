@@ -160,6 +160,88 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             kb.check()
 
+    def test_dacl_inheritance(self):
+        kb = self.kb
+        # Real ACCESS_ALLOWED_ACE format, SYSTEM, Administrators, OWNER RIGHTS.
+        import struct
+        def grant(authority, *rids, flags=0x10, kind=0):
+            sid = bytes([1, len(rids)]) + authority.to_bytes(6, "big")
+            sid += b"".join(struct.pack("<I", rid) for rid in rids)
+            return struct.pack("<BBHI", kind, flags, len(sid)+8, 0x1f01ff) + sid
+        inherited = (grant(5,18), grant(5,32,544), grant(3,4))
+        explicit = (grant(3,4,flags=0), grant(5,18,flags=0), grant(5,32,544,flags=0))
+        mode, raw = kb._dacl_for_write((0, 2, inherited))
+        self.assertEqual(mode, 0x20000004)
+        self.assertEqual(raw, bytes.fromhex("0200080000000000"))
+        self.assertEqual(kb._acl_entries(raw), (2, ()))
+        local = (grant(5,18,flags=0,kind=1), *explicit, explicit[0])
+        mode, raw = kb._dacl_for_write((0, 2, local + inherited))
+        self.assertEqual(kb._acl_entries(raw), (2, local))
+        mode, raw = kb._dacl_for_write((0x1000, 4, local + inherited))
+        self.assertEqual(mode, 0x80000004)
+        self.assertEqual(kb._acl_entries(raw), (4, local + inherited))
+        for broken in (b"", raw[:-1], raw[:10]+b"\0\0"+raw[12:]):
+            with self.assertRaises(ValueError):
+                kb._acl_entries(broken)
+
+    def test_config_dacl_repair(self):
+        kb = self.kb
+        original = b"D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)"
+        merged = b"D:(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)" + original[2:]
+        before, changed = map(access_signature, (original, merged))
+        self.assertNotEqual(before, changed)
+        # Exercise the commit/rollback path on every OS with simulated Win32 calls.
+        def replace(tmp, target, backup):
+            os.rename(target, backup)
+            os.rename(tmp, target)
+        for case in ("same", "repair", "denied", "mismatch", "read_error"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                tmp, target, backup = [Path(folder)/x for x in ("temp", "config", "bak")]
+                tmp.write_bytes(b"new")
+                target.write_bytes(b"old")
+                readings = [before, changed, before]
+                if case=="same":
+                    readings[1] = before
+                if case=="mismatch":
+                    readings[2] = changed
+                if case=="read_error":
+                    readings[1] = PermissionError("read failed")
+                with (patch.object(kb, "_replace_win_file", replace),
+                      patch.object(kb, "_read_win_dacl", side_effect=readings),
+                      patch.object(kb, "_write_win_dacl") as write):
+                    if case=="denied":
+                        write.side_effect = PermissionError("write failed")
+                    if case in ("denied", "mismatch", "read_error"):
+                        with self.assertRaises(OSError):
+                            kb._commit_win_config(tmp, target, backup, b"old")
+                        self.assertEqual(target.read_bytes(), b"old")
+                    else:
+                        kb._commit_win_config(tmp, target, backup, b"old")
+                        self.assertEqual(target.read_bytes(), b"new")
+                        self.assertEqual(backup.read_bytes(), b"old")
+                    if case in ("same", "read_error"):
+                        write.assert_not_called()
+                    else:
+                        write.assert_called_once_with(target, before)
+
+    def test_config_dacl_concurrent_edit(self):
+        kb = self.kb
+        target, tmp, backup = (kb.ROOT / name for name in ("config", "temp", "bak"))
+        target.write_bytes(b"old")
+        tmp.write_bytes(b"new")
+        def replace(tmp, target, backup):
+            os.rename(target, backup)
+            os.rename(tmp, target)
+            target.write_bytes(b"another editor")
+        with (patch.object(kb, "_replace_win_file", replace),
+              patch.object(kb, "_read_win_dacl", side_effect=["original", "changed"]),
+              patch.object(kb, "_write_win_dacl") as write):
+            with self.assertRaises(OSError):
+                kb._commit_win_config(tmp, target, backup, b"old")
+            write.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"another editor")
+        self.assertEqual(backup.read_bytes(), b"old")
+
     @unittest.skipUnless(sys.platform=="win32","Windows DACL test")
     def test_windows_acl(self):
         # Only inspect synthetic files under the temporary test directory.
@@ -182,8 +264,9 @@ class Tests(unittest.TestCase):
         kb.CONFIG.write_text('{"mcpServers":{}}', encoding="utf-8")
         original = acl(kb.CONFIG)
         self.assertTrue(original)
-        kb.setup()
+        result = kb.setup()
         self.assertEqual(access_signature(original),access_signature(acl(kb.CONFIG)))
+        self.assertEqual(access_signature(original),access_signature(acl(Path(result["backup"]))))
         reference = kb.DB.parent/"ordinary.txt"
         reference.write_text("test", encoding="utf-8")
         self.assertEqual(access_signature(acl(reference)),access_signature(acl(kb.DB)))
