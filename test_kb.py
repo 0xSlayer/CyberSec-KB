@@ -1580,5 +1580,60 @@ class ExtensionTests(unittest.TestCase):
         self.assertTrue(next(self.root.glob("KB-*/report.html")).stat().st_size>500)
         self.assertIn("1500",next(self.root.glob("KB-*/runs.csv")).read_text(encoding="utf-8-sig"))
 
+
+class ConsoleTests(unittest.TestCase):
+    def test_trace(self):
+        bench=load_module(HERE/"bench.py")
+        self.assertNotIn("bdu",bench.STANDARD)
+        entry=dict(id="CVE-2021-44228",state="found",total=1,matches=[dict(id="BDU:2021-05969")])
+        call=dict(type="tool_call",tool="bdu_lookup",provider_info=dict(plugin_id="mcp/cybersec-kb"),
+                  arguments=dict(id=entry["id"]),output=json.dumps([dict(type="text",text=json.dumps(entry))]))
+        msg=dict(type="message",content="STATE=FOUND\nTOTAL=1\nBDU=BDU:2021-05969\nHOST=UNKNOWN")
+        def score(*items):
+            return bench.evaluate("bdu",dict(output=list(items)))
+        self.assertTrue(score(call,msg)["passed"])
+        self.assertFalse(score(call,call,msg)["passed"])
+        self.assertFalse(score(call,dict(msg,content=msg["content"].replace("UNKNOWN","YES")))["passed"])
+        for key,value in (("arguments",{}),("provider_info",{}),("output","error"),
+                          ("output",dict(entry,total=2)),("output",dict(entry,state="not_loaded"))):
+            self.assertFalse(score(dict(call,**{key:value}),msg)["passed"])
+
+    def test_terminal_cleanup(self):
+        import io
+        kb=load_module(HERE/"kb.py")
+        stream=io.StringIO()
+        with patch.object(sys,"stderr",stream),patch.object(stream,"isatty",return_value=True),patch.dict(os.environ,TERM="xterm"):
+            with self.assertRaises(KeyboardInterrupt):
+                with kb.Activity("test") as activity:
+                    activity.meter(5,10,1)
+                    self.assertIn("50.0%",activity.label)
+                    activity.draw("progress")
+                    raise KeyboardInterrupt
+            self.assertFalse(activity.worker.is_alive())
+            self.assertTrue(stream.getvalue().endswith("\r"))
+
+    def test_cli_modes(self):
+        with tempfile.TemporaryDirectory() as d:
+            kb=shutil.copy(HERE/"kb.py",d)
+            def cli(*args):
+                return subprocess.run([sys.executable,"-I","-B",kb,*args],capture_output=True,timeout=20)
+            plain=cli("status")
+            self.assertFalse(json.loads(plain.stdout)["ready"])
+            self.assertIn("Для ATT&CK",plain.stdout.decode("utf-8"))
+            self.assertIn("Для ATT&CK",cli("status","--compact").stdout.decode("utf-8"))
+            panel=cli("status","--ui")
+            self.assertEqual(plain.returncode,panel.returncode)
+            self.assertIn(b"MISSING",panel.stdout)
+            self.assertNotIn(b"\x1b",panel.stdout)
+            self.assertEqual(panel.stderr,b"")
+            self.assertEqual(cli("status","--compact","--ui").returncode,2)
+            self.assertEqual(cli("serve","--ui").returncode,2)
+            source=Path(d)/"fixture.json"
+            source.write_bytes(fixture())
+            updated=cli("update","--only","attack","--file",str(source),"--ui")
+            self.assertEqual(updated.returncode,0,updated.stderr)
+            self.assertIn(b"OK",updated.stdout)
+            self.assertTrue(json.loads(cli("status","--compact").stdout)["ready"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
