@@ -1360,6 +1360,31 @@ class IncidentTests(unittest.TestCase):
         self.assertIn("1102",a["criteria"])
         self.assertTrue(b["criteria"])
         self.assertNotIn("criteria",c)
+    def test_review_mixed_claims(self):
+        negative = "Порт 443 не доказывает HTTPS"
+        positive = "RC4 подтверждает Kerberoasting"
+        for joiner in (", но ", ", а ", ", однако ", " и ", ", ", "; ", ". "):
+            for left, right in ((negative, positive), (positive, negative)):
+                with self.subTest(left=left, joiner=joiner):
+                    text = "Проверить время.\n" + left + joiner + right + "."
+                    flags = self.query("incident_review", text=text)["flags"]
+                    self.assertEqual([(f["rule"], f["lines"]) for f in flags], [("ticket", [2])])
+
+    def test_review_negation_boundaries(self):
+        for text, expected in [
+            ("Порт 443 не доказывает HTTPS, но RC4 не подтверждает Kerberoasting.", []),
+            ("Порт 443 доказывает HTTPS, но RC4 не подтверждает Kerberoasting.", ["port"]),
+            ("RC4 не доказывает Kerberoasting, а 4769 подтверждает Kerberoasting.", ["ticket"]),
+            ("5140 не подтверждает чтение, но 5145 доказывает копирование.", ["copy"]),
+            ("Порт 443, по мнению автора, доказывает HTTPS.", ["port"]),
+            ("RC4 и 4769 не подтверждают Kerberoasting.", []),
+            ("Порт 443 открыт, но RC4 подтверждает Kerberoasting.", ["ticket"]),
+            ("Порт 443 доказывает HTTPS, но RC4 подтверждает Kerberoasting.", ["ticket", "port"]),
+        ]:
+            with self.subTest(text=text):
+                flags = self.query("incident_review", text=text)["flags"]
+                self.assertEqual([f["rule"] for f in flags], expected)
+
     def test_review_no_echo(self):
         cache=self.kb.ReplyCache()
         out=cache.answer("incident_review",dict(text="DO_NOT_ECHO\nДля Kerberoasting нужна серия билетов."))
