@@ -1,6 +1,7 @@
 """Offline checks. Uses synthetic fixtures and a temporary configuration only."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ def access_signature(raw):
     """Compare a file DACL for this test, allowing only the AI bookkeeping bit."""
     header, start, entries = raw.strip().partition(b"(")
     if not header.startswith(b"D:") or not start or not entries.endswith(b")"):
-        raise ValueError("Expected a nonempty DACL from Get-Acl")
+        raise ValueError("Expected a nonempty file DACL")
     # Keep protection (P), inheritance request (AR), ACE ordering and all ACE flags.
     return header.replace(b"AI", b"", 1), entries
 
@@ -163,8 +164,19 @@ class Tests(unittest.TestCase):
     def test_windows_acl(self):
         # Only inspect synthetic files under the temporary test directory.
         def acl(p):
-            cmd = "$a=Get-Acl -LiteralPath '"+str(p).replace("'","''")+"' -ErrorAction Stop; $a.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)"
-            return subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",cmd],timeout=30).strip()
+            # Windows PowerShell 5.1 can read the DACL via .NET Framework
+            # even when the Get-Acl module cannot be autoloaded on a CI runner.
+            cmd = (
+                "$ErrorActionPreference = 'Stop'; "
+                "$section = [System.Security.AccessControl.AccessControlSections]::Access; "
+                "$acl = [System.IO.File]::GetAccessControl($env:KB_TEST_ACL_PATH, $section); "
+                "$acl.GetSecurityDescriptorSddlForm($section)"
+            )
+            return subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                env={**os.environ, "KB_TEST_ACL_PATH": str(p)},
+                timeout=30,
+            ).strip()
         kb = self.kb
         kb.CONFIG.parent.mkdir()
         kb.CONFIG.write_text('{"mcpServers":{}}', encoding="utf-8")
