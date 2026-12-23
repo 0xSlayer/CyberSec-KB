@@ -1,5 +1,33 @@
 # История изменений
 
+## 0.9.0 — 2026-12-23
+
+### Added
+
+- Interactive terminal UI and animated benchmark progress.
+- LM Studio model inspection and benchmark diagnostics.
+- Managed AD-01 investigation with evidence collection.
+- Analyst system prompt versions 1.5, 1.6 and 1.7.
+- Local PDF library with page-level indexing.
+- Lexical, vector and hybrid retrieval.
+- Evidence-grounded RAG prompt 1.1.
+- Compact grouped self-test interface.
+- BDU benchmark support.
+
+### Improved
+
+- Benchmark timeouts and cancellation handling.
+- API recovery and partial report preservation.
+- Windows terminal UTF-8 compatibility.
+- Evidence validation and source citation instructions.
+- Extended regression test coverage.
+- CLI and benchmark documentation.
+
+### Validation
+
+- 133 automated tests passed on Windows.
+- GitHub Actions CI passed for the merged feature branch.
+
 ## 0.8.0
 
 Первая публичная версия CyberSec-KB. Проект работает локально из командной строки и через MCP в LM Studio.

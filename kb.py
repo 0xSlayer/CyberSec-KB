@@ -31,7 +31,7 @@ import zipfile
 import zlib
 
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "enterprise.sqlite"
 CONFIG = Path.home() / ".lmstudio" / "mcp.json"
