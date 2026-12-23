@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -2082,5 +2083,98 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn(b"OK",updated.stdout)
             self.assertTrue(json.loads(cli("status","--compact").stdout)["ready"])
 
+class CompactTestResult(unittest.TextTestResult):
+    """Group results; let unittest retain full failures and buffered diagnostics."""
+    def __init__(self,stream,descriptions,verbosity):
+        super().__init__(stream,descriptions,verbosity)
+        self.showAll=self.dots=False
+        self.group=None
+        self.started=0
+        self.baseline=(0,0,0,0,0,0)
+
+    def totals(self):
+        return (self.testsRun,len(self.failures),len(self.errors),len(self.skipped),
+                len(self.expectedFailures),len(self.unexpectedSuccesses))
+
+    def color(self,label,code):
+        if (self.stream.isatty() and "NO_COLOR" not in os.environ
+                and os.getenv("TERM")!="dumb"
+                and (os.name!="nt" or os.getenv("MSYSTEM") or os.getenv("WT_SESSION"))):
+            return f"\033[{code}m{label}\033[0m"
+        return label
+
+    def flush_group(self):
+        if self.group is None:
+            return
+        n,f,e,skip,xfail,xpass=(a-b for a,b in zip(self.totals(),self.baseline))
+        bad=f+e+xpass
+        status=self.color("FAIL",91) if bad else self.color("SKIP",93) if skip or xfail else self.color("PASS",92)
+        notes=[]
+        if f: notes.append(f"failures {f}")
+        if e: notes.append(f"errors {e}")
+        if skip: notes.append(f"skipped {skip}")
+        if xfail: notes.append(f"expected failures {xfail}")
+        if xpass: notes.append(f"unexpected successes {xpass}")
+        suffix=" / "+", ".join(notes) if notes else ""
+        self.stream.writeln(f"  {status}  {self.group:<22} {n:>3} tests  {time.monotonic()-self.started:>7.2f} s{suffix}")
+        self.stream.flush()
+        self.group=None
+
+    def startTest(self,test):
+        name=test.__class__.__name__
+        if name!=self.group:
+            self.flush_group()
+            self.group=name
+            self.started=time.monotonic()
+            self.baseline=self.totals()
+        super().startTest(test)
+
+    def stopTestRun(self):
+        self.flush_group()
+        super().stopTestRun()
+
+
+class CompactTestRunner(unittest.TextTestRunner):
+    resultclass=CompactTestResult
+
+    def run(self,test):
+        self.stream.writeln("\n  CYBERSEC-KB   /   LOCAL LAB   /   SELF-TEST")
+        self.stream.writeln(f"  {test.countTestCases()} tests / offline synthetic fixtures")
+        self.stream.writeln("  ----------------------------------------------------------")
+        self.stream.flush()
+        return super().run(test)
+
+
+class TestDisplayTests(unittest.TestCase):
+    def test_compact_success_and_failure(self):
+        import io
+        class Demo(unittest.TestCase):
+            def test_ok(self):
+                print("EXPECTED NEGATIVE FIXTURE")
+            def test_bad(self):
+                print("FAILURE DIAGNOSTIC")
+                self.fail("synthetic failure")
+        stream=io.StringIO()
+        result=CompactTestRunner(stream=stream,buffer=True).run(
+            unittest.TestSuite([Demo("test_ok")]))
+        self.assertTrue(result.wasSuccessful())
+        self.assertIn("PASS",stream.getvalue())
+        self.assertNotIn("EXPECTED NEGATIVE FIXTURE",stream.getvalue())
+        stream=io.StringIO()
+        # unittest echoes failed buffered output to stdout; capture this nested run.
+        with patch("sys.stdout",io.StringIO()),patch("sys.stderr",io.StringIO()):
+            result=CompactTestRunner(stream=stream,buffer=True).run(
+                unittest.TestSuite([Demo("test_bad")]))
+        self.assertFalse(result.wasSuccessful())
+        self.assertIn("FAIL",stream.getvalue())
+        self.assertIn("FAILURE DIAGNOSTIC",stream.getvalue())
+        self.assertIn("synthetic failure",stream.getvalue())
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    # Keep unittest selection, --failfast, -k, --verbose and --quiet compatible.
+    detailed=any(x in ("-v","--verbose","-q","--quiet") for x in sys.argv[1:])
+    if detailed:
+        unittest.main(verbosity=2)
+    else:
+        unittest.main(testRunner=CompactTestRunner,verbosity=1,buffer=True)
