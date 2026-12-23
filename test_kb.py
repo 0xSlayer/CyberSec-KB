@@ -288,7 +288,7 @@ class Tests(unittest.TestCase):
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(rows),6)
         self.assertEqual(rows[0]["result"]["protocolVersion"],"2025-06-18")
-        self.assertEqual(len(rows[1]["result"]["tools"]),27)
+        self.assertEqual(len(rows[1]["result"]["tools"]),28)
         self.assertIn("T1685.005",rows[3]["result"]["content"][0]["text"])
         self.assertIn("error",rows[4])
         self.assertEqual(rows[-1]["result"],{})
@@ -652,7 +652,7 @@ class RiskTests(unittest.TestCase):
             result=kb.check()
             self.assertTrue(result["risk_ready"])
             self.assertEqual(set(result["risk_probes"].values()),{"found"})
-            self.assertEqual(len(result["tools"]),27)
+            self.assertEqual(len(result["tools"]),28)
             card=kb.tool("risk_lookup",{"id":self.key.lower()})
             self.assertEqual(card["kev"]["record"]["knownRansomwareCampaignUse"],"Unknown")
             self.assertEqual(card["epss"]["record"],{"epss":0.02,"percentile":0.8})
@@ -1005,7 +1005,7 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(full,self.kb.tool("kb_status",{}))
         self.assertFalse("sha256" in short or "source" in short)
         self.assertEqual(short["active"],full["active"])
-        self.assertEqual(len(self.kb.SCHEMAS),27)
+        self.assertEqual(len(self.kb.SCHEMAS),28)
         self.assertTrue(all("detail" in d["properties"] for d in self.kb.SCHEMAS.values()))
 
     def test_unique_and_replacement(self):
@@ -1490,6 +1490,108 @@ class ExtensionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.kb.local_build("docs",d)
         self.assertEqual(self.call("docs_search",query="Снимок")["state"],"found")
+    def test_books_index(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("Optional PyMuPDF not installed")
+        d=self.root/"books"
+        d.mkdir()
+        p=d/"sample.pdf"
+        with pymupdf.open() as doc:
+            doc.set_metadata({"title":"Synthetic security reference"})
+            page=doc.new_page()
+            page.insert_text((60,60),"Audit logs preserve evidence.")
+            doc.new_page()
+            page=doc.new_page()
+            page.insert_text((60,60),"Kerberos authentication reference.")
+            doc.save(p)
+        self.assertEqual(self.call("books_search",query="Kerberos")["state"],"not_loaded")
+        info=self.kb.book_build(d)
+        self.assertEqual((info["files"],info["pages"],info["pages_indexed"],info["pages_no_text"]),(1,3,2,1))
+        found=self.call("books_search",query="Kerberos")
+        self.assertEqual(found["items"][0]["page"],3)
+        self.assertEqual(found["items"][0]["sha256"],self.kb.hash_file(p))
+        self.assertEqual(self.call("books_search",query="Kerberos zzz")["mode"],"OR")
+        self.assertEqual(self.call("books_search",query="zzzz")["state"],"not_found")
+        self.assertEqual(self.kb.books_status()["total"],2)
+        self.assertEqual(self.call("docs_search",query="Kerberos")["state"],"not_loaded")
+        with self.assertRaises(ValueError):
+            self.call("books_search",query="Kerberos",path="sample.pdf")
+        p.unlink()
+        with self.assertRaises(ValueError):
+            self.kb.book_build(d)
+        self.assertEqual(self.call("books_search",query="Kerberos")["state"],"found")
+
+    def test_book_hybrid(self):
+        kb=self.kb
+        path=kb.local_path("books")
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with kb.contextlib.closing(kb.sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE metadata(payload TEXT)")
+            db.execute("INSERT INTO metadata VALUES (?)",(json.dumps({"updated_utc":"test","total":2}),))
+            db.execute("CREATE VIRTUAL TABLE chunks USING fts5(title,file UNINDEXED,body,page UNINDEXED,fragment UNINDEXED,digest UNINDEXED)")
+            db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?)",[
+                ("Reference","sample.pdf","Audit logs",1,1,"hash1"),
+                ("Reference","sample.pdf","Authentication records",2,1,"hash1")])
+        vectors=[[1.0]+[0.0]*767,[0.0,1.0]+[0.0]*766]
+        with patch.object(kb,"book_embed_request",return_value=vectors) as mock:
+            r=kb.books_embed("127.0.0.1",1234,False,10,2)
+            self.assertEqual(r["total"],2)
+            self.assertEqual(mock.call_args.args[-1],["Audit logs","Authentication records"])
+        self.assertEqual(kb.books_vector_status()["state"],"ready")
+        with patch.object(kb,"book_embed_request",return_value=[vectors[1]]):
+            r=kb.books_hybrid("Authentication","127.0.0.1",1234,False,10)
+            self.assertEqual(r["items"][0]["page"],2)
+            self.assertEqual(r["items"][0]["cosine"],1)
+            self.assertEqual(r["items"][0]["lexical_rank"],1)
+            self.assertEqual(r["items"][0]["vector_rank"],1)
+            r=kb.books_hybrid("unmatched","127.0.0.1",1234,False,10)
+            self.assertEqual(r["items"][0]["page"],2)
+            self.assertIsNone(r["lexical_mode"])
+        with patch.object(kb,"book_embed_request",side_effect=ValueError("server failed")):
+            with self.assertRaises(ValueError):
+                kb.books_embed("127.0.0.1",1234,False,10,2)
+        self.assertEqual(kb.books_vector_status()["state"],"ready")
+        with kb.contextlib.closing(kb.sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE chunks SET body='Replacement' WHERE rowid=1")
+        self.assertEqual(kb.books_vector_status()["state"],"stale")
+        with patch.object(kb,"book_embed_request") as mock:
+            self.assertEqual(kb.books_hybrid("Authentication","127.0.0.1",1234,False,10)["state"],"stale")
+            mock.assert_not_called()
+
+    def test_book_embedding_api(self):
+        kb=self.kb
+        v=[2.0]+[0.0]*767
+        response=json.dumps({"data":[{"index":1,"embedding":v},{"index":0,"embedding":v}]}).encode()
+        with patch.object(kb.http.client,"HTTPConnection") as connect:
+            conn=connect.return_value
+            conn.getresponse.return_value.status=200
+            conn.getresponse.return_value.read.return_value=response
+            with patch.dict(kb.os.environ,{"LM_API_TOKEN":"test-token"}):
+                out=kb.book_embed_request("192.168.88.216",1235,False,20,["one","two"])
+                args=conn.request.call_args.args
+                self.assertEqual(args[:2],("POST","/v1/embeddings"))
+                self.assertEqual(json.loads(args[2])["input"],["search_document: one","search_document: two"])
+                self.assertNotIn("Authorization",args[3])
+                kb.book_embed_request("192.168.88.216",1235,True,20,["one","two"],query=True)
+                args=conn.request.call_args.args
+                self.assertEqual(json.loads(args[2])["input"],["search_query: one","search_query: two"])
+                self.assertEqual(args[3]["Authorization"],"Bearer test-token")
+            self.assertEqual(out[0][0],1.0)
+            with self.assertRaises(ValueError):
+                kb.book_embed_request("8.8.8.8",1235,True,20,["test"])
+            with self.assertRaises(ValueError):
+                kb.book_unit([0.0]*768)
+            with self.assertRaises(ValueError):
+                kb.book_unit([float("nan")]*768)
+
+    def test_book_chunks(self):
+        chunks=list(self.kb.book_chunks("Audit "*700))
+        self.assertGreater(len(chunks),1)
+        self.assertTrue(all(0<len(c)<=1100 for c in chunks))
+        self.assertEqual(list(self.kb.book_chunks("  ")),[])
+
     def test_no_files_from_mcp(self):
         for name,args in [("docs_search",{"query":"file","path":"X"}),("linux_lookup",{"ids":[1]}),
                           ("risk_review",{"ids":["bad"]}),("windows_lookup",{"event_id":True}),
@@ -1561,8 +1663,14 @@ class ExtensionTests(unittest.TestCase):
                                  dict(type="message",content="PAIR=AC\nREAD=UNKNOWN")],
                          stats=dict(input_tokens=1500))
                 self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps(msg).encode())
+                if body.get("stream"):
+                    self.send_header("Content-Type","text/event-stream")
+                    self.end_headers()
+                    for event in (dict(type="tool_call.start",tool="linux_lookup"),dict(type="chat.end",result=msg)):
+                        self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
+                else:
+                    self.end_headers()
+                    self.wfile.write(json.dumps(msg).encode())
         with HTTPServer(("127.0.0.1",0),Fake) as server:
             worker=threading.Thread(target=server.serve_forever,daemon=True)
             worker.start()
@@ -1582,6 +1690,312 @@ class ExtensionTests(unittest.TestCase):
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_format_diagnostics(self):
+        b=load_module(HERE/"bench.py")
+        def check(text):
+            return b.evaluate("clock",dict(output=[dict(type="tool_call",tool="incident_facts"),
+                                                   dict(type="message",content=text)]))
+        good="SPAN=95\nGIB=8\nMBPS=UNKNOWN\nPROTOCOL=UNKNOWN"
+        self.assertTrue(check(good)["passed"])
+        for prefix,reason in [("```","fence"),("PRIVATE=VALUE","unknown_key"),("private text","invalid_line")]:
+            r=check(prefix+"\n"+good)
+            self.assertEqual(r["format_detail"],"1:"+reason)
+            self.assertFalse(r["passed"])
+            self.assertEqual(r["correct"],4)
+        self.assertIn("duplicate_SPAN",check(good+"\nSPAN=95")["format_detail"])
+        self.assertIn("missing_SPAN",check("GIB=8")["format_detail"])
+
+    def test_prompt_template(self):
+        b=load_module(HERE/"bench.py")
+        for case,(_,_,answers) in b.CASES.items():
+            original=b.payload("test",case,"default","")
+            enhanced=b.payload("test",case,"default","",True)
+            self.assertTrue(enhanced["input"].startswith(original["input"]))
+            self.assertEqual(enhanced["input"].splitlines()[-len(answers):],[k+"=<VALUE>" for k in answers])
+            self.assertEqual(enhanced["integrations"],original["integrations"])
+
+    def test_short_deadline(self):
+        import threading
+        b=load_module(HERE/"bench.py")
+        args=b.argparse.Namespace(port=1,host="127.0.0.1",timeout=3600,send_token=False,case_timeout=0.15)
+        stop=threading.Event()
+        def block(*a,notify):
+            stop.wait(2)
+        try:
+            with patch.object(b,"request",side_effect=block),self.assertRaisesRegex(RuntimeError,"CASE_TIMEOUT"):
+                b.short_request(args,{})
+        finally:
+            stop.set()
+
+    def test_compact16(self):
+        b=load_module(HERE/"bench.py")
+        prompt=b.system_text(b.argparse.Namespace(prompt_version="1.6"))
+        self.assertLess(len(prompt),len(b.system_text(b.argparse.Namespace(prompt_version="1.5"))))
+        for case in b.STANDARD:
+            body=b.payload("mock",case,"default",prompt,True)
+            self.assertEqual(body["integrations"],["mcp/cybersec-kb"])
+            self.assertEqual(body["system_prompt"],prompt)
+        self.assertNotIn("T1685.005",prompt)
+
+    def test_v4_filtered(self):
+        b=load_module(HERE/"bench.py")
+        result=b.diagnostics("codes",dict(output=[dict(type="message",content="A=RC4\nB=PRIVATE"),
+            dict(type="tool_call",arguments=dict(ids=["ETYPES:17","PRIVATE"],text="PRIVATE"))]),[])
+        self.assertNotIn("PRIVATE",str(result))
+        self.assertIn("ETYPES:17",str(result))
+        self.assertIn("A=RC4",result["observed"])
+
+    def test_v4_resume(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(case="linux",out=Path(d),model=["mock"],mode=["default"],repeat=3,
+                    menu=False,template=False,plain=True,diagnostics=True)
+            ok=dict(output=[dict(type="tool_call",tool="linux_lookup"),dict(type="message",content="PAIR=AC\nREAD=UNKNOWN")])
+            with patch.object(b,"short_request",side_effect=[RuntimeError("MCP_LIMIT: second tool"),RuntimeError("CASE_TIMEOUT: test"),ok]),patch.object(b,"recover",return_value=True) as check:
+                self.assertEqual(b.run_suite(args,kb),1)
+                self.assertEqual(check.call_count,2)
+            import csv
+            with next(Path(d).rglob("runs.csv")).open(encoding="utf-8-sig") as f:
+                rows=list(csv.DictReader(f,delimiter=";"))
+            self.assertEqual([float(r["score"]) for r in rows],[0,0,100])
+
+    def test_short_guard(self):
+        import io
+        b=load_module(HERE/"bench.py")
+        self.assertTrue(b.payload("demo","codes","default","test")["stream"])
+        one=b'data: {"type":"tool_call.start","tool":"linux_lookup"}\n\ndata: {"type":"tool_call.success"}\n\n'
+        end=b'data: {"type":"chat.end","result":{"output":[]}}\n\n'
+        with self.assertRaisesRegex(RuntimeError,"MCP_LIMIT"):
+            b.read_ad01_stream(io.BytesIO(one+one+end),b.SingleCallGuard())
+        self.assertEqual(b.read_ad01_stream(io.BytesIO(one+end),b.SingleCallGuard()),{"output":[]})
+        self.assertEqual(b.read_ad01_stream(io.BytesIO(one+one+end),None),{"output":[]})
+
+    def test_ad01_sse(self):
+        import io
+        b=load_module(HERE/"bench.py")
+        def packet(kind,**kw):
+            return b"event: "+kind.encode()+b"\r\ndata: "+json.dumps(dict(type=kind,**kw),ensure_ascii=False).encode()+b"\r\n\r\n"
+        chunk=packet("message.delta",content="Тест")
+        end=packet("chat.end",result=dict(output=[]))
+        got=[]
+        res=b.read_ad01_stream(io.BytesIO(b": heartbeat\n\n"+chunk+end),lambda k,e:got.append(e["content"]))
+        self.assertEqual(got,["Тест"])
+        self.assertEqual(res,dict(output=[]))
+        for raw in (chunk,packet("error")+end):
+            with self.assertRaises(RuntimeError):
+                b.read_ad01_stream(io.BytesIO(raw),None)
+
+    def test_ad01_timeout(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        def interrupt(*args,notify):
+            self.assertTrue(args[1]["stream"])
+            notify("tool_call.start",dict(tool="code_batch"))
+            notify("reasoning.delta",dict(content="HIDDEN"))
+            notify("message.delta",dict(content="Текст"))
+            raise TimeoutError
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(model=["mock"],host="127.0.0.1",port=1234,timeout=1,
+                                      send_token=False,out=Path(d),plain=True)
+            with patch.object(b,"request",side_effect=interrupt),self.assertRaisesRegex(RuntimeError,"тайм-аут"):
+                b.run_ad01(args,kb,"default")
+            self.assertFalse(list(Path(d).glob("*/analysis.txt")))
+            text=next(Path(d).glob("*/analysis.partial.txt")).read_text(encoding="utf-8-sig")
+            self.assertIn("Текст",text)
+            self.assertNotIn("HIDDEN",text)
+
+    def test_ad01_managed(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        evidence=b.managed_ad01_evidence(kb)
+        self.assertEqual(evidence["incident_facts"]["count"],13)
+        self.assertEqual(evidence["incident_facts"]["span_s"],508)
+        self.assertEqual(len(evidence["event_batch"]["items"]),9)
+        self.assertTrue(any(x["id"]=="KRB:0x18" for x in evidence["code_batch"]["items"]))
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(model=["mock"],host="127.0.0.1",port=1234,timeout=10,
+                send_token=False,out=Path(d),plain=True,prompt_version="1.6",
+                ad01_managed=True,ad01_timeout=10)
+            answer="\n".join(f"## {i}. Section" for i in range(1,13))+"\n[END-AD01]"
+            with patch.object(b,"request",return_value=dict(output=[dict(type="message",content=answer)])) as api:
+                self.assertEqual(b.run_ad01(args,kb,"off",True),0)
+                body=api.call_args.args[1]
+                self.assertEqual(body["integrations"],[])
+                self.assertIn("Локальный справочный пакет",body["input"])
+                self.assertNotIn("Reviewer",body["input"])
+                self.assertEqual(body["reasoning"],"off")
+            report=next(Path(d).glob("*/analysis.txt")).read_text(encoding="utf-8-sig")
+            self.assertIn("strategy   managed",report)
+            self.assertIn("local_checks   3",report)
+            self.assertTrue(list(Path(d).glob("*/evidence.json")))
+
+    def test_managed_rag(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        item=dict(title="Synthetic",file="sample.pdf",page=3,fragment=1,sha256="digest",text="Audit logs preserve evidence.",cosine=0.8)
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(rag_query="What are audit logs?",rag_search="audit logs",
+                rag_strategy="hybrid",rag_reasoning="off",rag_timeout=10,model=["mock"],
+                host="127.0.0.1",port=1234,send_token=False,timeout=10,plain=True,
+                out=Path(d),data_dir=Path(d))
+            original=kb.DB
+            with patch.object(kb,"books_hybrid",return_value=dict(state="found",items=[item])) as retrieval, patch.object(
+                b,"request",return_value=dict(output=[dict(type="message",content="Evidence [S1]")],stats={"input_tokens":100})) as api:
+                self.assertEqual(b.run_rag(args,kb),0)
+                self.assertEqual(retrieval.call_args.args[0],"audit logs")
+                body=api.call_args.args[1]
+                self.assertEqual(body["integrations"],[])
+                self.assertEqual(body["reasoning"],"off")
+                self.assertEqual(json.loads(body["input"])["sources"][0]["page"],3)
+            self.assertEqual(kb.DB,original)
+            report=json.loads(next(Path(d).glob("*/summary.json")).read_text(encoding="utf-8"))
+            self.assertEqual(report["citations"],["S1"])
+            self.assertEqual(report["source_count"],1)
+            self.assertEqual(report["stats"]["input_tokens"],100)
+            self.assertFalse(list(Path(d).glob("*/analysis.partial.txt")))
+            args.rag_strategy="none"
+            with patch.object(kb,"books_hybrid") as retrieval, patch.object(
+                b,"request",return_value=dict(output=[dict(type="message",content="General knowledge")])) as api:
+                self.assertEqual(b.run_rag(args,kb),0)
+                retrieval.assert_not_called()
+                self.assertEqual(json.loads(api.call_args.args[1]["input"])["sources"],[])
+            args.rag_strategy="hybrid"
+            with patch.object(kb,"books_hybrid",return_value=dict(state="stale")),patch.object(b,"request") as api:
+                with self.assertRaisesRegex(ValueError,"stale"):
+                    b.run_rag(args,kb)
+                api.assert_not_called()
+        self.assertTrue(b.rag_citations("no refs",[dict(id="S1")])["missing"])
+        self.assertEqual(b.rag_citations("bad [S2]",[dict(id="S1")])["unknown"],["S2"])
+
+    def test_ad01_guard(self):
+        b=load_module(HERE/"bench.py")
+        got=[]
+        guard=b.Ad01Guard(lambda k,e:got.append(k),2)
+        guard("tool_call.start",{})
+        guard("tool_call.start",{})
+        with self.assertRaisesRegex(RuntimeError,"AD01_MCP_LIMIT"):
+            guard("tool_call.start",{})
+        self.assertEqual(len(got),2)
+        guard.cancel()
+        with self.assertRaisesRegex(RuntimeError,"CANCELLED"):
+            guard("message.delta",{"content":"late"})
+        with self.assertRaisesRegex(RuntimeError,"AD01_MCP_LIMIT"):
+            b.Ad01Guard(lambda k,e:None,0)("tool_call.start",{})
+
+    def test_ad01_structure(self):
+        b=load_module(HERE/"bench.py")
+        eleven="\n".join(f"## {i}. Title" for i in range(1,12))
+        issues=b.ad01_structure(eleven+"\n12. Action\n2. Сохранить,")
+        self.assertEqual(len(issues),2)
+        self.assertIn("12",issues[0])
+        whole=eleven+"\n## 12. Sources\nText."
+        self.assertFalse(b.ad01_structure(whole))
+        self.assertTrue(b.ad01_structure(whole,True))
+        self.assertFalse(b.ad01_structure(whole+"\n[END-AD01]",True))
+
+    def test_model_snapshot(self):
+        b=load_module(HERE/"bench.py")
+        data=dict(models=[dict(type="llm",key="demo",path="PRIVATE",capabilities={"reasoning":{"allowed_options":["on","off"]}},
+             loaded_instances=[dict(id="warm",config=dict(context_length=32768,flash_attention=False))]),
+             dict(type="llm",key="cold")])
+        args=b.argparse.Namespace(model=["warm"],host="127.0.0.1",port=1234,send_token=False)
+        with patch.object(b,"request",return_value=data) as api:
+            rows=b.inspect_model(args)
+            self.assertIsNone(api.call_args.args[1])
+        self.assertEqual(rows[0]["context_length"],32768)
+        self.assertEqual(rows[0]["reasoning"],["on","off"])
+        self.assertIs(rows[0]["flash_attention"],False)
+        self.assertNotIn("PRIVATE",str(rows))
+        self.assertFalse(b.model_snapshot(data,"cold")[0]["loaded"])
+        self.assertFalse(b.model_snapshot(data,"unknown"))
+
+    def test_prompt15_ad01(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(model=["mock"],host="127.0.0.1",port=1234,timeout=10,
+                send_token=False,out=Path(d),plain=True,prompt_version="1.5")
+            answer="\n".join(f"## {i}. Section" for i in range(1,13))+"\n[END-AD01]"
+            with patch.object(b,"request",return_value=dict(output=[dict(type="message",content=answer)])) as api:
+                self.assertEqual(b.run_ad01(args,kb,"default",True),0)
+                body=api.call_args.args[1]
+                self.assertNotIn("reasoning",body)
+                self.assertEqual(body["system_prompt"],(HERE/"prompts/System-Prompt-RU-1.5.txt").read_text(encoding="utf-8-sig"))
+                self.assertNotIn("Finance",body["system_prompt"])
+                self.assertEqual(body["integrations"],["mcp/cybersec-kb"])
+                self.assertEqual((body["temperature"],body["max_output_tokens"]),(0,6144))
+            report=next(Path(d).glob("AD-01-*/analysis.txt")).read_text(encoding="utf-8-sig")
+            for key in ("prompt_version   1.5","system_id","task_id","server_default"):
+                self.assertIn(key,report)
+
+    def test_lab_ad01(self):
+        b=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        with tempfile.TemporaryDirectory() as d:
+            args=b.argparse.Namespace(model=["mock"],host="127.0.0.1",port=1234,timeout=10,
+                                      send_token=False,out=Path(d),plain=True)
+            data=dict(output=[dict(type="reasoning",content="HIDDEN"),
+                              dict(type="tool_call",tool="incident_facts",output="PRIVATE"),
+                              dict(type="message",content="Заключение")])
+            with patch.object(b,"request",return_value=data) as api:
+                b.run_ad01(args,kb,"off")
+                body=api.call_args.args[1]
+                self.assertEqual(body["input"],(HERE/"examples/ad01/LMStudio-AD-01.txt").read_text(encoding="utf-8-sig"))
+                self.assertEqual(body["reasoning"],"off")
+                self.assertEqual(body["integrations"],["mcp/cybersec-kb"])
+            result=next(Path(d).glob("AD-01-*/analysis.txt")).read_text(encoding="utf-8-sig")
+            self.assertIn("Заключение",result)
+            self.assertIn("incident_facts",result)
+            self.assertNotIn("HIDDEN",result)
+            self.assertNotIn("PRIVATE",result)
+
+    def test_lab_menu(self):
+        import io
+        bench=load_module(HERE/"bench.py")
+        kb=load_module(HERE/"kb.py")
+        data={"models":[dict(type="embedding",key="skip"),dict(type="llm",key="cold"),
+                        dict(type="llm",key="base",loaded_instances=[dict(id="warm")])]}
+        self.assertEqual(bench.available_models(data),[("warm",True),("cold",False)])
+        with tempfile.TemporaryDirectory() as folder:
+            args=bench.argparse.Namespace(model=None,host="127.0.0.1",port=1234,plain=True,
+                  template=False,send_token=False,repeat=1,out=Path(folder),data_dir=Path(folder),timeout=10,menu=True)
+            answer=dict(output=[dict(type="tool_call",tool="code_batch"),
+                        dict(type="message",content="A=AES128\nB=RC4\nC=KDC_ERR_KEY_EXPIRED")])
+            original=kb.DB
+            with patch.object(bench,"request",side_effect=[data]+[answer]*4) as api,patch.object(sys,"stdout",io.StringIO()) as output,patch("builtins.input",side_effect=["1","1","8","2","2","5","6","0"]):
+                self.assertEqual(bench.menu(args,kb),0)
+            self.assertEqual(kb.DB,original)
+            self.assertEqual(args.model,["warm"])
+            self.assertIn("PASS",output.getvalue())
+            self.assertNotIn("Ошибка",output.getvalue())
+            self.assertEqual([x.args[1].get("reasoning","default") for x in api.call_args_list[1:]],
+                             ["default","off","off","default"])
+            self.assertEqual(len(list(Path(folder).glob("KB-*/runs.csv"))),1)
+
+    def test_lab_models_endpoint(self):
+        bench=load_module(HERE/"bench.py")
+        with patch.object(bench.http.client,"HTTPConnection") as conn:
+            resp=conn.return_value.getresponse.return_value
+            resp.status=200
+            resp.read.return_value=b'{"models":[]}'
+            self.assertEqual(bench.request(1235,None,2),{"models":[]})
+            self.assertEqual(conn.return_value.request.call_args.args,("GET","/api/v1/models"))
+
+    def test_bench_host(self):
+        bench=load_module(HERE/"bench.py")
+        for invalid in ("https://localhost","8.8.8.8","10.0.0.1:1235","127.1","169.254.169.254"):
+            with self.assertRaises(bench.argparse.ArgumentTypeError):
+                bench.api_host(invalid)
+        with patch.dict(os.environ,LM_API_TOKEN="test"),patch.object(bench.http.client,"HTTPConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b"{}"
+            for host,allow,auth in (("192.168.1.20",False,False),("10.0.0.2",True,True),("127.0.0.1",False,True)):
+                bench.request(1235,{},5,host,allow)
+                conn.assert_called_with(host,1235,timeout=5)
+                self.assertEqual("Authorization" in conn.return_value.request.call_args.args[3],auth)
+
     def test_trace(self):
         bench=load_module(HERE/"bench.py")
         self.assertNotIn("bdu",bench.STANDARD)
