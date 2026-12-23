@@ -414,7 +414,7 @@ tr:hover{background:#213650}progress{width:100%;accent-color:#62d8c2;margin-top:
 
 def system_text(args):
     version=getattr(args,"prompt_version","1.4")
-    if version not in ("1.4","1.5","1.6"):
+    if version not in ("1.4","1.5","1.6","1.7"):
         raise ValueError("prompt version")
     return (BASE/"prompts"/f"System-Prompt-RU-{version}.txt").read_text(encoding="utf-8-sig")
 
@@ -720,6 +720,23 @@ RAG_SYSTEM="""Ты локальный аналитик информационн�
 доказательств и безопасном администрировании."""
 
 
+RAG_SYSTEM_11=RAG_SYSTEM+"""\nДля каждого существенного утверждения укажи именно
+поддерживающий его фрагмент; проверь, что он содержит все заявленные детали.
+Не превращай необязательную рекомендацию автора в требование. Если фрагмент
+обрывается, не достраивай недостающие данные. Различай содержание источника
+и собственный вывод. Если источник описывает ослабление защитных мер,
+явно обозначь, что это описание изолированного учебного стенда, а не
+рекомендация для рабочей среды. Не переноси учебные секреты в реальные системы.
+Не используй нерелевантный фрагмент только ради цитаты."""
+
+
+def rag_system(args):
+    version=getattr(args,"rag_prompt_version","1.0")
+    if version not in ("1.0","1.1"):
+        raise ValueError("RAG prompt version")
+    return "books-rag-"+version,RAG_SYSTEM if version=="1.0" else RAG_SYSTEM_11
+
+
 def rag_sources(args,kb):
     # Only CLI retrieves embeddings before chat starts. No nested MCP request.
     strategy=args.rag_strategy
@@ -773,7 +790,8 @@ def run_rag(args,kb):
     (root/"evidence.json").write_text(json.dumps(evidence,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
     print(f"  Источники {len(sources)} / {retrieval:.2f} с",flush=True)
     task=json.dumps(dict(question=query,sources=sources),ensure_ascii=False,separators=(",",":"))
-    body=dict(model=args.model[0],input=task,system_prompt=RAG_SYSTEM,
+    prompt_id,system=rag_system(args)
+    body=dict(model=args.model[0],input=task,system_prompt=system,
               store=False,stream=True,integrations=[],temperature=0,max_output_tokens=2048)
     if args.rag_reasoning=="off":
         body["reasoning"]="off"
@@ -820,7 +838,7 @@ def run_rag(args,kb):
     summary=dict(model=args.model[0],strategy=args.rag_strategy,reasoning=args.rag_reasoning,
                  retrieval_seconds=round(retrieval,3),generation_seconds=round(seconds,3),
                  total_seconds=round(time.monotonic()-started,3),source_count=len(sources),
-                 prompt_id="books-rag-1.0",temperature=0,max_output_tokens=2048,
+                 prompt_id=prompt_id,temperature=0,max_output_tokens=2048,
                  stats={k:(data.get("stats") or {}).get(k) for k in STATS},**check)
     summary["stop_reason"]=data.get("stop_reason") or data.get("finish_reason") or (data.get("stats") or {}).get("stop_reason") or "unknown"
     (root/"analysis.txt").write_text(answer+"\n",encoding="utf-8-sig")
@@ -903,13 +921,14 @@ def menu(args,kb):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--prompt-version",choices=("1.4","1.5","1.6"),default="1.4")
+    p.add_argument("--prompt-version",choices=("1.4","1.5","1.6","1.7"),default="1.4")
     p.add_argument("--inspect-model",action="store_true",help="Only GET model configuration, no inference")
     p.add_argument("--ad01",choices=("default","off","default-brief","off-brief"),help="Single AD-01 run")
     p.add_argument("--rag-query",help="Managed books question, without MCP")
     p.add_argument("--rag-search",help="Short retrieval terms, separate from the question")
     p.add_argument("--rag-strategy",choices=("none","lexical","vector","hybrid"),default="hybrid")
     p.add_argument("--rag-reasoning",choices=("off","default"),default="off")
+    p.add_argument("--rag-prompt-version",choices=("1.0","1.1"),default="1.0")
     p.add_argument("--rag-timeout",type=int,default=900)
     p.add_argument("--ad01-managed",action="store_true",help="AD-01: local factual packet, no model MCP")
     p.add_argument("--ad01-timeout",type=int,default=1800,help="AD-01 wall time in seconds")

@@ -1737,6 +1737,31 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(body["system_prompt"],prompt)
         self.assertNotIn("T1685.005",prompt)
 
+    def test_prompt17(self):
+        b=load_module(HERE/"bench.py")
+        old=b.system_text(b.argparse.Namespace(prompt_version="1.6"))
+        new=b.system_text(b.argparse.Namespace(prompt_version="1.7"))
+        self.assertTrue(new.startswith(old))
+        self.assertIn("Только для развёрнутого анализа",new)
+        self.assertIn("SHA-256",new)
+        for case in b.STANDARD:
+            a=b.payload("mock",case,"off",old,True)
+            z=b.payload("mock",case,"off",new,True)
+            self.assertEqual(a,{**z,"system_prompt":old})
+        self.assertNotIn("T1685.005",new)
+        self.assertNotIn("AD-01",new)
+        self.assertNotIn("81 с",new)
+
+    def test_rag_prompt_versions(self):
+        b=load_module(HERE/"bench.py")
+        self.assertEqual(b.rag_system(b.argparse.Namespace()),("books-rag-1.0",b.RAG_SYSTEM))
+        ident,prompt=b.rag_system(b.argparse.Namespace(rag_prompt_version="1.1"))
+        self.assertEqual(ident,"books-rag-1.1")
+        self.assertTrue(prompt.startswith(b.RAG_SYSTEM))
+        self.assertIn("обрывается",prompt)
+        with self.assertRaises(ValueError):
+            b.rag_system(b.argparse.Namespace(rag_prompt_version="invalid"))
+
     def test_v4_filtered(self):
         b=load_module(HERE/"bench.py")
         result=b.diagnostics("codes",dict(output=[dict(type="message",content="A=RC4\nB=PRIVATE"),
@@ -1854,6 +1879,14 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(report["source_count"],1)
             self.assertEqual(report["stats"]["input_tokens"],100)
             self.assertFalse(list(Path(d).glob("*/analysis.partial.txt")))
+            args.rag_prompt_version="1.1"
+            args.rag_strategy="hybrid"
+            with patch.object(kb,"books_hybrid",return_value=dict(state="found",items=[item])), patch.object(
+                b,"request",return_value=dict(output=[dict(type="message",content="Evidence [S1]")])) as api:
+                self.assertEqual(b.run_rag(args,kb),0)
+                self.assertEqual(api.call_args.args[1]["system_prompt"],b.RAG_SYSTEM_11)
+            reports=[json.loads(x.read_text(encoding="utf-8")) for x in Path(d).glob("*/summary.json")]
+            self.assertIn("books-rag-1.1",[x["prompt_id"] for x in reports])
             args.rag_strategy="none"
             with patch.object(kb,"books_hybrid") as retrieval, patch.object(
                 b,"request",return_value=dict(output=[dict(type="message",content="General knowledge")])) as api:
